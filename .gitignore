@@ -1,0 +1,8 @@
+.env
+.venv/
+__pycache__/
+*.log
+berichten/
+settings.json
+voorspelling.json
+.streamlit/secrets.toml
