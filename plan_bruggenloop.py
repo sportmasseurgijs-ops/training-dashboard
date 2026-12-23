@@ -7,6 +7,7 @@ import sys
 from datetime import date, timedelta
 
 import coach as C
+import horloge as HL
 
 START = date(2026, 12, 23)      # vandaag (wo)
 W1 = date(2026, 12, 28)         # maandag week 1
@@ -165,6 +166,8 @@ def ev(d, typ, name, desc, mins, cat="WORKOUT"):
     e = {"category": cat, "start_date_local": f"{d}T00:00:00", "name": f"{name} {TAG}", "description": desc}
     if cat == "WORKOUT" or cat.startswith("RACE"):
         e.update(type=typ, moving_time=int(mins * 60))
+        if cat == "WORKOUT" and typ in ("WeightTraining", "Workout"):
+            e["description"], e["moving_time"] = HL.with_steps(desc, "kracht" if typ == "WeightTraining" else "mobiliteit", mins)
     return e
 
 
