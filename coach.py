@@ -252,6 +252,76 @@ STATUS_LABEL = {"groen": "Groen", "oranje": "Oranje", "rood": "Rood", "onbekend"
 
 
 # ---------------------------------------------------------------- context
+def readiness(w, a, day, s):
+    """Trainingsgereedheid 0-100 (eigen berekening, opgebouwd zoals Garmin Training Readiness)."""
+    day = pd.Timestamp(day)
+    if w.empty or day not in w.index:
+        return {"score": None, "status": "Onbekend", "parts": {}, "hersteltijd": None}
+    row, parts = w.loc[day], {}
+    target = float(s.get("slaap_min_uren", 7))
+    ss, sh = _num(row.get("sleepScore")), _num(row.get("sleepH"))
+    if ss or sh:
+        v = ss if ss else max(0, min(100, 100 - max(0, target - sh) * 25))
+        parts["Slaap"] = (v, f"score {ss:.0f}" if ss else f"{sh:.1f} u")
+    hist = w[(w.index <= day) & (w.index > day - pd.Timedelta(days=3))].get("sleepH", pd.Series(dtype=float)).dropna()
+    if len(hist) >= 2:
+        m = hist.mean()
+        parts["Slaapgeschiedenis"] = (max(0, min(100, 100 - max(0, target - m) * 30)), f"gem. {m:.1f} u over {len(hist)} nachten")
+    hv = w.get("hrv", pd.Series(dtype=float))
+    last7 = hv[(hv.index <= day) & (hv.index > day - pd.Timedelta(days=7))].dropna()
+    base = hv[(hv.index <= day - pd.Timedelta(days=7)) & (hv.index > day - pd.Timedelta(days=60))].dropna()
+    if len(base) < 5:
+        base = hv[hv.index < day].dropna()
+    if len(last7) >= 2 and len(base) >= 3:
+        z = (last7.mean() - base.mean()) / max(base.std() or 0, base.mean() * 0.05)
+        lab = "gebalanceerd" if -1 <= z <= 1.5 else "laag" if z < -1 else "boven normaal"
+        parts["HRV-status"] = (max(0, min(100, 80 + z * 15)) if z < 0 else 85, f"{last7.mean():.0f} ms 7d vs {base.mean():.0f} ms, {lab}")
+    elif _num(row.get("hrv")):
+        parts["HRV-status"] = (70, f"{row.get('hrv'):.0f} ms (te weinig dagen voor status)")
+    atl, ctl = _num(row.get("atl")) or 0, _num(row.get("ctl")) or 0
+    if ctl >= 15:
+        ratio = atl / ctl
+        parts["Acute belasting"] = (max(0, min(100, 100 - max(0, ratio - 1.0) * 80)), f"7d {atl:.0f} vs 42d {ctl:.0f} (ratio {ratio:.2f})")
+    else:
+        parts["Acute belasting"] = (max(0, min(100, 100 - max(0, atl - 25) * 2)), f"7d belasting {atl:.0f} (opbouwfase)")
+    rest = 0.0
+    if a is not None and not a.empty:
+        now = pd.Timestamp.now() if day.date() == date.today() else day + pd.Timedelta(hours=8)
+        rec = a[(a.start <= now) & (a.start > now - pd.Timedelta(hours=96))]
+        for _, x in rec.iterrows():
+            need = float(x.icu_training_load or 0) * 0.45 + (x.get("moving_time") or 0) / 3600 * 2
+            done = (now - x.start).total_seconds() / 3600 - (x.get("moving_time") or 0) / 3600
+            rest = max(rest, need - done)
+    parts["Hersteltijd"] = (max(0, min(100, 100 - rest * 2.5)), f"nog ~{rest:.0f} u" if rest >= 1 else "hersteld")
+    wts = {"Slaap": 1, "Slaapgeschiedenis": 1, "HRV-status": 1.5, "Acute belasting": 1, "Hersteltijd": 1}
+    sc = sum(v * wts[k] for k, (v, _) in parts.items()) / sum(wts[k] for k in parts)
+    if _num(row.get("injury")) and _num(row.get("injury")) >= 3:
+        sc = min(sc, 40)
+    st_ = "Hoog" if sc >= 75 else "Gemiddeld" if sc >= 50 else "Laag" if sc >= 25 else "Zeer laag"
+    return {"score": sc, "status": st_, "parts": parts, "hersteltijd": rest}
+
+
+def stress_index(w, s):
+    """Fysiologische stress per dag 0-100 (eigen berekening): HRV-daling en rust-HR-stijging t.o.v. baseline,
+    aangevuld met je eigen stressscore (1-4) als die is ingevuld."""
+    out = []
+    n = int(s.get("baseline_dagen", 28))
+    for d in w.index:
+        b = w[(w.index < d) & (w.index >= d - pd.Timedelta(days=n))]
+        row, parts = w.loc[d], []
+        hrv, hb = _num(row.get("hrv")), _num(b["hrv"].mean()) if "hrv" in b and len(b["hrv"].dropna()) >= 3 else None
+        if hrv and hb:
+            parts.append(max(0, min(100, 35 - (hrv - hb) / hb * 200)))
+        rhr, rb = _num(row.get("restingHR")), _num(b["restingHR"].mean()) if "restingHR" in b and len(b["restingHR"].dropna()) >= 3 else None
+        if rhr and rb:
+            parts.append(max(0, min(100, 35 + (rhr - rb) * 10)))
+        subj = _num(row.get("stress"))
+        if subj:
+            parts.append((subj - 1) / 3 * 100)
+        out.append(sum(parts) / len(parts) if parts else None)
+    return pd.Series(out, index=w.index, dtype=float)
+
+
 def day_context(day=None, s=None):
     s = s or load_settings()
     day = day or date.today()

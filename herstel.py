@@ -70,7 +70,7 @@ def bmr(s, weight):
 
 def render(wellness_fn, acts_fn, S):
     c0, c1 = st.columns([3, 1])
-    sub = c0.segmented_control("Onderdeel", ["Overzicht", "Slaap", "Hart en HRV", "Calorieën en activiteit", "Ruwe data"],
+    sub = c0.segmented_control("Onderdeel", ["Overzicht", "Readiness en stress", "Slaap", "Hart en HRV", "Calorieën en activiteit", "Ruwe data"],
                                default="Overzicht", label_visibility="collapsed", key="hsub") or "Overzicht"
     days = c1.selectbox("Periode", [14, 30, 90, 180, 365, 3650], index=1, key="hdays",
                         format_func=lambda d: "Alles" if d == 3650 else f"{d} dagen", label_visibility="collapsed")
@@ -99,8 +99,9 @@ def render(wellness_fn, acts_fn, S):
         kpi(k[2], "HRV", f"{last.hrv:.0f} ms" if pd.notna(last.get("hrv")) else "–", f"gem. {stat(w.hrv):.0f} ms" if stat(w.get('hrv', pd.Series(dtype=float))) else "")
         kpi(k[3], "Rusthartslag", f"{last.restingHR:.0f}" if pd.notna(last.get("restingHR")) else "–",
             f"gem. {stat(w.restingHR):.0f}" if stat(w.get('restingHR', pd.Series(dtype=float))) else "")
-        kpi(k[4], "Stappen", f"{last.steps:,.0f}".replace(",", ".") if pd.notna(last.get("steps")) else "–",
-            f"gem. {stat(w.steps):,.0f}".replace(",", ".") if stat(w.get('steps', pd.Series(dtype=float))) else "")
+        rd = C.readiness(w_all, acts_fn(date.today() - timedelta(days=5), date.today()), w.index[-1].date(), S)
+        kpi(k[4], "Readiness", f"{rd['score']:.0f}" if rd["score"] is not None else "–", rd["status"],
+            "good" if (rd["score"] or 0) >= 75 else "warn" if (rd["score"] or 0) >= 50 else "bad" if rd["score"] is not None else None)
         kpi(k[5], "Vorm (TSB)", f"{last.tsb:+.0f}", f"fitness {last.ctl:.1f}")
         st.write("")
         f = go.Figure()
@@ -126,6 +127,65 @@ def render(wellness_fn, acts_fn, S):
         rec = C.recovery(w_all, w.index[-1].date(), S)
         with st.container(border=True):
             st.markdown(f"**Vandaag: {C.STATUS_LABEL[rec['status']]}**  \n" + "  \n".join(f"- {x}" for x in rec["redenen"]))
+
+    # ============================================================ READINESS EN STRESS
+    elif sub == "Readiness en stress":
+        a5 = acts_fn(date.today() - timedelta(days=days + 5), date.today())
+        rd = C.readiness(w_all, a5, w.index[-1].date(), S)
+        tone = lambda v: "good" if v >= 75 else "warn" if v >= 50 else "bad"
+        si = C.stress_index(w_all, S)
+        si_w = si[si.index >= start]
+        k = st.columns(4)
+        kpi(k[0], "Training readiness", f"{rd['score']:.0f}" if rd["score"] is not None else "–", rd["status"], tone(rd["score"]) if rd["score"] is not None else None)
+        kpi(k[1], "Hersteltijd", f"{rd['hersteltijd']:.0f} u" if rd["hersteltijd"] and rd["hersteltijd"] >= 1 else "0 u", "geschat op basis van je laatste trainingen")
+        lsi = si_w.dropna()
+        kpi(k[2], "Stress vandaag", f"{lsi.iloc[-1]:.0f}" if not lsi.empty else "–", f"gem. {lsi.mean():.0f} over periode" if not lsi.empty else "",
+            None if lsi.empty else ("good" if lsi.iloc[-1] < 40 else "warn" if lsi.iloc[-1] < 60 else "bad"))
+        subj = w.get("stress", pd.Series(dtype=float)).dropna()
+        kpi(k[3], "Eigen stressscore", f"{subj.iloc[-1]:.0f} / 4" if not subj.empty else "–", "invullen bij Vandaag, Hoe voel je je")
+        st.write("")
+        if rd["parts"]:
+            l, r = st.columns([2, 3], gap="large")
+            with l:
+                st.markdown("**Waar de readiness uit bestaat**")
+                for name, (v, txt) in rd["parts"].items():
+                    col = GREEN if v >= 75 else ORANGE if v >= 50 else RED
+                    st.markdown(f'<div style="margin:6px 0 2px;font-size:.9rem"><b>{name}</b> <span style="color:#8a8f98">· {txt}</span></div>'
+                                f'<div style="background:#eef0f3;border-radius:4px;height:8px"><div style="width:{v:.0f}%;background:{col};height:8px;border-radius:4px"></div></div>',
+                                unsafe_allow_html=True)
+            with r:
+                hist = []
+                for d in w.index:
+                    hist.append(C.readiness(w_all, a5, d.date(), S)["score"])
+                hs = pd.Series(hist, index=w.index, dtype=float)
+                f = go.Figure()
+                f.add_bar(x=w.date, y=hs, marker_color=[GREEN if v >= 75 else ORANGE if v >= 50 else RED for v in hs.fillna(0)], name="readiness",
+                          text=hs.round(0), textposition="outside")
+                f.update_yaxes(range=[0, 110])
+                st.plotly_chart(layout(f, 260, "Training readiness per dag"))
+        f = go.Figure()
+        f.add_bar(x=si_w.index, y=si_w, marker_color=[GREEN if v < 40 else ORANGE if v < 60 else RED for v in si_w.fillna(0)], name="stress (berekend)")
+        if not subj.empty:
+            f.add_scatter(x=subj.index, y=(subj - 1) / 3 * 100, mode="markers", marker=dict(size=10, color=GREY, symbol="diamond"), name="eigen score")
+        f.update_yaxes(range=[0, 100])
+        st.plotly_chart(layout(f, 260, "Stress per dag (hoger = meer belasting)"))
+        l, r = st.columns(2)
+        for col, key, lab, colr in ((l, "avgSleepingHR", "Hartslag tijdens slaap", RED), (r, "respiration", "Ademhaling (/min)", BLUE)):
+            ser = w.get(key, pd.Series(dtype=float)).dropna()
+            if not ser.empty:
+                f = go.Figure()
+                f.add_scatter(x=ser.index, y=ser, mode="lines+markers", line=dict(color=colr), name=lab)
+                col.plotly_chart(layout(f, 220, lab))
+        with st.container(border=True):
+            st.markdown(
+                "**Hoe dit werkt.** Garmin stuurt Training Readiness, Body Battery en stress niet door naar intervals.icu, "
+                "dus die getallen kun je hier niet 1-op-1 zien. Deze pagina berekent ze daarom zelf, op dezelfde manier als Garmin: "
+                "uit je slaap (afgelopen nacht en de laatste 3 nachten), HRV-status (7 dagen tegen je baseline), acute belasting "
+                "en geschatte hersteltijd na je laatste trainingen. Stress komt uit je HRV en rusthartslag tegen je baseline, "
+                "plus je eigen stressscore als je die invult. Met maar een paar weken data zijn de waarden nog grof; ze worden "
+                "nauwkeuriger naarmate er meer nachten binnenkomen.  \n"
+                "**Lezen:** 75+ is klaar voor een zware training, 50-75 normaal trainen, onder 50 rustig of hersteltraining."
+            )
 
     # ============================================================ SLAAP
     elif sub == "Slaap":
